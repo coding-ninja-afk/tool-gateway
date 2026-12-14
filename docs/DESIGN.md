@@ -4,39 +4,77 @@ Due T+0:45. One page; bullets are fine. Update it at the end and say where you c
 
 ## 1. Data model
 
-_Your tables and their key columns._
+- tools: name, URL, input/output schema, runtime settings, filters.
+- agents / agent_permissions: agent identity and allowed tools.
+- rate_limits: agent, tool, window, count.
+- calls: agent, tool, idempotency key, input/hash, status, attempts, result, timestamps.
+- audit_events: sequence, call ID, event data, previous hash, current hash.
+- audit_head: latest sequence and hash.
 
 ## 2. Rate limit
 
-_How it stays exact when many requests arrive at once. Which window type, and why._
+- Fixed one-minute window, 10 calls per agent/tool.
+- Atomic conditional upsert in Postgres using database time. No in-memory counters.
+- Reserve the idempotency key and consume quota in the same transaction.
+- Duplicates and retries don't consume additional quota.
+- Fixed window is simpler but allows bursts around window boundaries.
 
 ## 3. No double runs
 
-_How idempotency and crash recovery work together. Your call states, and what happens to a call stuck in `running` after a crash._
+- Unique constraint on (agent_id, idempotency_key).
+Same key and input: return stored result or wait for the running call. Different input: 409.
+- States: pending, running, succeeded, failed, unknown.
+- Persist state and attempt count before calling the tool.
+- Pass call ID downstream for deduplication. Recover pending calls after restart; retry interrupted calls only when downstream deduplication is supported. Otherwise mark unknown.
+- Gateway alone cannot guarantee exactly-once external execution.
 
 ## 4. Audit chain
 
-_How records link, how concurrent writes avoid forking the chain, and what you store when a tool returns personal data._
+- SHA-256 of canonical event data and previous hash.
+- Lock audit_head when appending to prevent concurrent writers from forking the chain.
+- Save terminal call state and audit event in the same transaction.
+- Verify sequence, hashes and chain head from a consistent snapshot.
+- Mask PII before storing audit data. Never log credentials.
+- Global chain may become a write bottleneck. Not tamper-proof against full database access.
 
 ## 5. Concurrency
 
-_How the per-tool cap and circuit breaker work, and how slots free up after a crash._
+- Per-tool in-memory limit. Reject excess calls with 503 rather than queue.
+- Release slots in finally; restart clears local slots.
+- Circuit breaker: closed/open/half-open, one recovery probe.
+- Every retry acquires a slot and checks the breaker.
+- Retry 5xx, connection errors and timeouts when safe, with exponential backoff. No retries on 4xx.
+- No open DB transactions during HTTP calls.
+- Remote execution may survive a local timeout or crash; strict remote limits need tool cooperation.
 
 ## 6. Safety filters
 
-_Where they run, how each tool picks its filters, what happens if a filter errors, and what each filter misses._
+- Limit body size and JSON depth early.
+- Configurable input/output filters per tool. Fail closed and audit changes/blocks.
+- Input: URL guard, SQL/shell/traversal patterns.
+- Output: size, schema, email/phone masking, prompt injection checks.
+- Regex checks are heuristic. DNS checks alone don't prevent rebinding.
 
 ## 7. Order of checks
 
-_The order a call goes through size, schema, filters, permission, rate limit and cap, and why._
+- Size/depth - identity - tool lookup - permission - schema - input filters - idempotency.
+- Existing call: replay/wait.
+- New call: concurrency/breaker admission - atomic key/quota reservation - persist running state.
+- Execute/retry - output filters - save result + audit - respond.
+- Audit rejected requests too.
 
 ## 8. Features 9–13
 
-_How background calls, approvals and credentials would fit your data model, even if you don't reach them._
+- Async: durable jobs, polling, signed webhook outbox with delivery IDs.
+- Approval: additional call state, approver and expiry.
+- Credentials: encrypted per-tool credentials, rotation.
+- Audit scale: cursor pagination, protected checkpoints.
+- Performance: concurrent load test, latency and memory measurements.
 
 ## 9. Not building
 
-_What you're leaving out, and why._
+- No UI, real authentication, Redis, ORM.
+- Single-worker and trusted registry assumption.
 
 ## Changes during the day
 
