@@ -91,6 +91,24 @@ Implement tamper-evident audit logging and verification.
 
 No issues found.
 
+## Entry 6
+
+**What I asked for**
+
+Implement concurrency limits and circuit breakers.
+
+**What it got wrong**
+
+Half-open probe handling and admission rollback could incorrectly affect breaker state.
+
+**How I caught it**
+
+Codex's initial review and my review of slot lifecycle.
+
+**What I changed**
+
+Separated downstream outcomes from slot cleanup and added regression tests.
+
 ---
 
 ## Decisions I made myself

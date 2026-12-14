@@ -204,9 +204,9 @@ def lookup(api, agent, call_id):
     return api.get(f"/calls/{call_id}", headers={"X-Agent-ID": agent})
 
 
-def register(api, agent, *names):
+def register(api, agent, *names, cap=5):
     for name in names:
-        assert api.post("/tools", json=slow(name)).status_code == 201
+        assert api.post("/tools", json={**slow(name), "max_concurrency": cap}).status_code == 201
     assert permissions(api, agent, list(names)).status_code == 200
 
 
@@ -229,7 +229,7 @@ def simultaneous(api, agent, keys, delay=0):
 
 def test_50_simultaneous_requests(api, agent):
     other = agent + "-b"
-    register(api, agent, agent, other)
+    register(api, agent, agent, other, cap=50)
     within_one_minute(5)
     before = count()
     responses = simultaneous(api, agent, [str(i) for i in range(50)])
@@ -484,7 +484,7 @@ def verify(client):
 
 def test_concurrent_audit_writes_and_cleanup(isolated_db):
     with service_process(isolated_db) as (client, _):
-        register(client, "writer", "writer")
+        register(client, "writer", "writer", cap=50)
         assert verify(client) == {"ok": True, "checked": 0}
         within_one_minute(5)
         with ThreadPoolExecutor(1) as workers:
@@ -564,3 +564,91 @@ def test_terminal_state_rolls_back_if_audit_insert_fails(isolated_db):
             database_url=isolated_db,
         ) == "running"
         assert verify(client) == {"ok": True, "checked": 0}
+
+
+def test_cap_measured_at_stub(isolated_db):
+    with (
+        service_process(isolated_db, service="tools") as (stub, _),
+        service_process(isolated_db) as (client, _),
+    ):
+        tool = {**slow("cap"), "url": str(stub.base_url.join("/slow")), "max_concurrency": 5}
+        assert client.post("/tools", json=tool).status_code == 201
+        assert permissions(client, "cap", ["cap"]).status_code == 200
+        responses = simultaneous(client, "cap", list(map(str, range(20))), delay=0.8)
+        rejected = [i for i, r in enumerate(responses) if r.status_code != 200]
+        assert len(rejected) == 15
+        for i in rejected:
+            assert_error(responses[i], 503, "tool_busy")
+        assert stub.get("/slow/concurrency").json() == {"active": 0, "peak": 5}
+        assert stub.get("/slow/count").json()["count"] == 5
+        assert db_value("SELECT sum(used) FROM rate_limits", database_url=isolated_db) == 5
+        assert db_value("SELECT count(*) FROM calls", database_url=isolated_db) == 5
+        assert invoke(client, "cap", "cap", key=str(rejected[0])).status_code == 200
+
+
+def test_busy_duplicates_wait_and_replay(api, agent):
+    register(api, agent, agent, cap=1)
+    saved = invoke(api, agent, agent, key="done")
+    before = count()
+    with ThreadPoolExecutor(1) as workers:
+        first = workers.submit(invoke, api, agent, agent, 1, "running")
+        deadline = time.monotonic() + 2
+        while count() == before and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert_error(invoke(api, agent, agent, key="other"), 503, "tool_busy")
+        assert invoke(api, agent, agent, key="done").content == saved.content
+        assert_error(invoke(api, agent, agent, 0, "running"), 409, "idempotency_conflict")
+        assert not first.done()
+        duplicate = invoke(api, agent, agent, 1, "running")
+        assert duplicate.status_code == 200 and duplicate.content == first.result().content
+    assert count() == before + 1
+
+
+def test_open_breaker_blocks_retry_and_allows_one_probe(isolated_db):
+    with (
+        service_process(isolated_db, service="tools") as (stub, _),
+        service_process(isolated_db, retries=4) as (client, _),
+    ):
+        url = str(stub.base_url.join("/flaky?delay=0.6"))
+        tool = {**slow("breaker"), "url": url, "supports_idempotency": True}
+        assert client.post("/tools", json=tool).status_code == 201
+        assert permissions(client, "breaker", ["breaker"]).status_code == 200
+        assert stub.put("/flaky/failure-rate?rate=1").status_code == 200
+        failed = invoke(client, "breaker", "breaker", key="fail")
+        assert_error(failed, 503, "circuit_open")
+        assert failed.json()["attempts"] == 3
+        assert invoke(client, "breaker", "breaker", key="fail").content == failed.content
+        assert stub.put("/flaky/failure-rate?rate=0").status_code == 200
+        assert_error(invoke(client, "breaker", "breaker", key="next"), 503, "circuit_open")
+        assert db_value("SELECT sum(cardinality(received_at)) FROM stub_calls",
+                        database_url=isolated_db) == 3
+        assert db_value("SELECT count(*) FROM calls", database_url=isolated_db) == 1
+        time.sleep(5.1)
+        probes = simultaneous(client, "breaker", list(map(str, range(10))))
+        assert sum(r.status_code == 200 for r in probes) == 1
+        for response in probes:
+            if response.status_code != 200:
+                assert_error(response, 503, "circuit_open")
+        assert db_value("SELECT sum(cardinality(received_at)) FROM stub_calls",
+                        database_url=isolated_db) == 4
+        assert invoke(client, "breaker", "breaker", key="next").status_code == 200
+        assert db_value("SELECT sum(used) FROM rate_limits", database_url=isolated_db) == 3
+
+
+def test_recovery_respects_cap_without_inventing_attempts(isolated_db):
+    with service_process(isolated_db) as (client, _):
+        register(client, "recover", "recover", cap=1)
+    db_value(
+        """INSERT INTO calls (agent_id, tool_id, idempotency_key, input, status)
+           SELECT 'recover', id, k::text, '{"delay":0.5}', 'pending'
+           FROM tools CROSS JOIN generate_series(1, 3) k""",
+        database_url=isolated_db,
+    )
+    with service_process(isolated_db) as (client, _):
+        results = [invoke(client, "recover", "recover", 0.5, str(i)) for i in range(1, 4)]
+        assert sorted(r.status_code for r in results) == [200, 503, 503]
+        for response in results:
+            if response.status_code == 503:
+                assert_error(response, 503, "tool_busy")
+                assert response.json()["attempts"] == 0
+        assert invoke(client, "recover", "recover").status_code == 200

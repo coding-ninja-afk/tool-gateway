@@ -10,7 +10,7 @@ class RateLimited(Exception):
     pass
 
 
-async def reserve(pool, agent, key, tool_id, payload, limit, max_attempts):
+async def reserve(pool, agent, key, tool_id, payload, limit, max_attempts, admit):
     async with pool.acquire() as conn, conn.transaction():
         # A competing insert waits for the winner to commit or roll back.
         call_id = await conn.fetchval(
@@ -20,8 +20,11 @@ async def reserve(pool, agent, key, tool_id, payload, limit, max_attempts):
             agent, key, tool_id, payload, max_attempts,
         )
         if call_id is None:
-            return None
+            return None, None
 
+        # The key is still uncommitted. Busy/open rejection rolls it back, and
+        # competing duplicates wait on the unique key before checking capacity.
+        dispatch = admit()
         used = await conn.fetchval(
             """INSERT INTO rate_limits (agent_id, tool_id, window_start, used)
                VALUES ($1, $2, date_trunc('minute', statement_timestamp()), 1)
@@ -33,7 +36,7 @@ async def reserve(pool, agent, key, tool_id, payload, limit, max_attempts):
         if used is None:
             # Escape the transaction so the rejected key is rolled back too.
             raise RateLimited
-        return call_id
+        return call_id, dispatch
 
 
 async def replay(pool, agent, key, tool_id, payload):

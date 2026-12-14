@@ -29,6 +29,24 @@ guarantee, a 5xx response or timeout ends the call as `unknown` and returns HTTP
 may have completed its action even if the gateway never received a response.
 Backoff starts at 100 ms and doubles after each failure.
 
+### Concurrency and circuit breakers
+
+Each tool has its own in-process limit (default five). New calls over the limit
+receive HTTP 503 with `tool_busy`. Duplicates wait or replay even at capacity.
+Three downstream failures without a success open the circuit for five seconds.
+HTTP 4xx responses do not count toward that threshold. After cooldown, one
+probe can run. Success closes the circuit. Other calls receive HTTP 503 with
+`circuit_open` while the circuit is open or the probe is running.
+
+Retries and recovered calls check both controls before recording an attempt.
+If blocked, they finish with 503 and retain the previous attempt count. Slots
+are released before backoff. Restarting clears local slots and breaker state.
+Remote work can outlive a gateway timeout or crash.
+
+The stub exposes `GET /slow/concurrency` for active and peak requests since
+startup. Set `PUT /flaky/failure-rate?rate=1` to force failure and `rate=0` to
+restore success. An explicit `fail_first` overrides this setting.
+
 ### Audit history
 
 [`GET /audit/verify`](http://localhost:8000/audit/verify) checks the SHA-256 chain

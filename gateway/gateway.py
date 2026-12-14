@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -16,6 +16,7 @@ from referencing.exceptions import Unresolvable
 
 import audit
 import calls
+from controls import Rejected, ToolControl
 from request_logging import log_request
 from schemas import check_schema, constraint_message, validator
 
@@ -39,6 +40,7 @@ async def lifespan(app: FastAPI):
     async with asyncpg.create_pool(DATABASE_URL, min_size=0, max_size=10, init=configure_connection) as pool:
         await pool.execute(Path(__file__).with_name("schema.sql").read_text())
         app.state.pool = pool
+        app.state.controls = {}
         async with httpx.AsyncClient() as client:
             app.state.client = client
             # Snapshot before serving requests so recovery never picks up new calls.
@@ -195,29 +197,43 @@ async def invoke(
         return await reject(request, 422, "schema_validation_failure", constraint_message(issue, "input"))
 
     pool = app.state.pool
+    control = tool_control(tool)
     try:
-        call_id = await calls.reserve(
-            pool, x_agent_id, idempotency_key, tool["id"], body.input, RATE_LIMIT, RETRY_COUNT + 1
-        )
+        # Keep ownership through commit and dispatch, including cancellation.
+        with ExitStack() as first_slot:
+            call_id, dispatch = await calls.reserve(
+                pool, x_agent_id, idempotency_key, tool["id"], body.input,
+                RATE_LIMIT, RETRY_COUNT + 1, lambda: first_slot.enter_context(control.slot()),
+            )
+            if call_id is not None:
+                return await execute(call_id, request.state.request_id, first_slot, dispatch)
     except calls.RateLimited:
         return await reject(request, 429, "rate_limit_exceeded", "Rate limit exceeded")
-    if call_id is None:
-        response = await calls.replay(pool, x_agent_id, idempotency_key, tool["id"], body.input)
-        if response is None:
-            return await reject(request, 409, "idempotency_conflict", "Key already used with another tool or input")
-        return response
+    except Rejected as exc:
+        return await reject(request, 503, exc.code, exc.message)
 
-    return await execute(call_id, request.state.request_id)
+    response = await calls.replay(pool, x_agent_id, idempotency_key, tool["id"], body.input)
+    if response is None:
+        return await reject(request, 409, "idempotency_conflict", "Key already used with another tool or input")
+    return response
 
 
-async def execute(call_id, request_id):
+def tool_control(tool):
+    controls = app.state.controls
+    if tool["id"] not in controls:
+        controls[tool["id"]] = ToolControl(tool["max_concurrency"])
+    return controls[tool["id"]]
+
+
+async def execute(call_id, request_id, first_slot=None, dispatch=None):
     pool = app.state.pool
     call = await pool.fetchrow(
-        """SELECT c.status, c.input, c.attempts, c.max_attempts, t.url,
+        """SELECT c.status, c.input, c.attempts, c.max_attempts, t.url, t.id, t.max_concurrency,
                   t.timeout_seconds, t.supports_idempotency
            FROM calls c JOIN tools t ON t.id=c.tool_id WHERE c.call_id=$1""",
         call_id,
     )
+    control = tool_control(call)
     attempts = call["attempts"]
     safe = call["supports_idempotency"]
     headers = {"X-Request-ID": request_id, "X-Call-ID": str(call_id),
@@ -236,18 +252,30 @@ async def execute(call_id, request_id):
     while attempts < call["max_attempts"]:
         if attempts:
             await asyncio.sleep(0.1 * 2 ** (attempts - 1))
-        # Commit the dispatch marker before sending any bytes. Never hold a
-        # connection while waiting for HTTP or sleeping between attempts.
-        attempts = await calls.start_attempt(pool, call_id, retry_reason)
         try:
-            async with asyncio.timeout(call["timeout_seconds"]):
-                response = await app.state.client.post(
-                    call["url"], json=call["input"], headers=headers, timeout=None
-                )
-            response.raise_for_status()
-            result = response.json()
-            if not isinstance(result, dict):
-                return await failure(502, "downstream_failure", "Expected a JSON object")
+            # Exit the slot before backoff, response persistence or replay.
+            with ExitStack() as slots:
+                if first_slot is None:
+                    dispatch = slots.enter_context(control.slot())
+                else:
+                    slots.enter_context(first_slot.pop_all())
+                    first_slot = None
+                try:
+                    attempts = await calls.start_attempt(pool, call_id, retry_reason)
+                except (TimeoutError, ValueError) as exc:
+                    # Do not route persistence errors through downstream retry handling.
+                    raise RuntimeError("Could not persist attempt") from exc
+                with dispatch:
+                    async with asyncio.timeout(call["timeout_seconds"]):
+                        response = await app.state.client.post(
+                            call["url"], json=call["input"], headers=headers, timeout=None
+                        )
+                    response.raise_for_status()
+                    result = response.json()
+                    if not isinstance(result, dict):
+                        raise ValueError("Expected a JSON object")
+        except Rejected as exc:
+            return await failure(503, exc.code, exc.message)
         except httpx.HTTPStatusError as exc:
             retry_reason = f"http_{exc.response.status_code}"
             if exc.response.is_server_error and not safe:

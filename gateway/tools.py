@@ -27,6 +27,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.state.executions = 0
+app.state.active = 0
+app.state.peak = 0
+app.state.failure_rate = 0.3
 app.middleware("http")(log_request)
 
 
@@ -63,15 +66,31 @@ class SlowInput(BaseModel, extra="forbid"):
 
 @app.post("/slow")
 async def slow(body: SlowInput, x_call_id: UUID | None = Header(None)):
-    if await run_stub(x_call_id):
-        app.state.executions += 1
-        await asyncio.sleep(body.delay)
-    return {"message": "completed"}
+    app.state.active += 1
+    app.state.peak = max(app.state.peak, app.state.active)
+    try:
+        if await run_stub(x_call_id):
+            app.state.executions += 1
+            await asyncio.sleep(body.delay)
+        return {"message": "completed"}
+    finally:
+        app.state.active -= 1
+
+
+@app.get("/slow/concurrency")
+async def slow_concurrency():
+    return {"active": app.state.active, "peak": app.state.peak}
 
 
 @app.get("/slow/count")
 async def slow_count():
     return {"count": app.state.executions}
+
+
+@app.put("/flaky/failure-rate")
+async def set_failure_rate(rate: float = Query(ge=0, le=1)):
+    app.state.failure_rate = rate
+    return {"failure_rate": rate}
 
 
 @app.post("/flaky")
@@ -82,7 +101,7 @@ async def flaky(
     delay: float = Query(0, ge=0, le=10),
 ):
     await run_stub(x_call_id, fail_first or 0, failure_status,
-                   0.3 if fail_first is None else 0)
+                   app.state.failure_rate if fail_first is None else 0)
     await asyncio.sleep(delay)
     return {"message": "completed"}
 

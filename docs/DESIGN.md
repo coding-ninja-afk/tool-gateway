@@ -90,5 +90,6 @@ Same key and input: return stored result or wait for the running call. Different
 - Idempotency - 10 points.
 - Retries - 6 points.
 - Tamper-evident audit log - 10 points.
+- Concurrency controls - 10 points.
 
-Total: 50/100. 36 tests passed.
+Total: 60/100. 44 tests passed.

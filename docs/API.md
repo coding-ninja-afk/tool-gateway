@@ -218,7 +218,13 @@ Example: `/flaky?fail_first=2` fails twice before succeeding.
 
 `GET /stats/{call_id}` returns downstream request timestamps (Unix seconds) and the durable execution count.
 
+`GET /slow/concurrency` returns active and peak requests since stub startup.
+
+`PUT /flaky/failure-rate?rate=1` sets the failure probability
+(0–1). Explicit fail_first overrides this setting.
+
 ## Changelog
 
 - Clarified schema support, tool identifiers and permission replacement behavior. Added /slow/count for testing.
 - Added flaky tool test controls and per-call execution statistics.
+- Added stub concurrency statistics and failure-rate control.
