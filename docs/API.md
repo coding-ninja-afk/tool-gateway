@@ -74,9 +74,18 @@ Request:
 ```json
 {"tools": ["tool_A", "tool_B"]}
 ```
-Returns 200 with the updated permissions. Create the agent if needed and replace it's existing permissions. Unkown tools return 404.
+
+Returns 200 with the updated permissions, for example:
+
+```json
+{"agent_id": "agent-1", "tools": ["tool_A", "tool_B"]}
+```
+
+Create the agent if needed and replace its existing permissions atomically. An empty array revokes all permissions. Unknown tools return 404 without changing existing permissions.
 
 ### POST /tools/{tool_name}/invoke
+
+`tool_name` is the registered tool name, not its database ID.
 
 Required headers: `X-Agent-ID`, `Idempotency-Key`.
 
@@ -106,7 +115,7 @@ Example: `POST /tools/slow/invoke`
 
 ### GET /calls/{call_id}
 
-`X-Agent-ID` required.
+`call_id` is a UUID. `X-Agent-ID` required.
 
 Example: `GET /calls/random_uuid`
 
@@ -189,8 +198,18 @@ Success (200):
 
 Successful responses are JSON objects. Retry transient 5xx, connection errors and timeouts when safe. No retries on 4xx.
 
-Idempotent tools deduplicate by call ID. Test controls and counters will be documented when implemented.
+Idempotent tools deduplicate by call ID.
+
+`GET /slow/count` returns the number of accepted downstream executions, including calls that later time out.
+
+```json
+{"count": 1}
+```
+
+The counter resets on stub service restart.
+
+Additional test controls and counters will be documented when implemented.
 
 ## Changelog
 
-_What changed after T+1:15, and when._
+- Clarified schema support, tool identifiers and permission replacement behavior. Added /slow/count for testing.

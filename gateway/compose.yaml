@@ -47,6 +47,8 @@ services:
     profiles: [test]
     build: .
     command: pytest -q
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://gateway:gateway@db:5432/gateway}
     depends_on:
       gateway:
         condition: service_healthy

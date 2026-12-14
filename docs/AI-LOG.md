@@ -25,6 +25,25 @@ During quick code review after change.
 
 Use COPY .. with default exclusion, so new modules and SQL files are included automatically.
 
+## Entry 2
+
+**What I asked for**
+
+Implement tool registry, permissions, input validation and basic tool invocation with tests.
+
+**What it got wrong**
+
+- Error helper parameter collision caused 500 instead of 504.
+- Schema validation errors exposed raw input values.
+- Some tests only checked HTTP status codes.
+
+**How I caught it**
+
+The timeout issue was caught during Codex's test run. I identified the validation disclosure and incomplete assertions during code review.
+
+**What I changed**
+
+Instructed againt to fix the parameter collision, sanitized validation errors and added regression tests.
 
 ## Entry 1
 

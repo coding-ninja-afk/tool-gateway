@@ -11,8 +11,10 @@ docker compose up --build --wait
 This starts PostgreSQL 16 and two single-worker FastAPI services in the background.
 The [gateway health check](http://localhost:8000/health) runs `SELECT 1` through
 the asyncpg pool with a 3-second deadline and returns `{"status":"ok","database":"ok"}` or HTTP 503.
-The [stub service](http://localhost:8001/health) currently exposes only its health
-check. Tool behavior and gateway features are pending.
+The gateway runs `schema.sql` at startup, including on existing volumes. PostgreSQL
+must be available at startup. Register tools, replace agent permissions and invoke
+the [slow stub](http://localhost:8001/slow/count) using the [API reference](../docs/API.md).
+Each accepted request makes one HTTP attempt. Reusing a key can execute a tool again.
 
 Use `docker compose logs -f gateway tools` to see JSON request logs. Stop the
 services with `docker compose down`. PostgreSQL data persists in a named volume.
@@ -33,6 +35,7 @@ file before starting the services.
 docker compose run --rm --build tests
 ```
 
-This runs pytest with HTTPX against the Compose services. It checks both health
-responses and request IDs. Re-run the startup command after changing application
+This runs pytest with HTTPX against the Compose services. Integration tests use
+unique names and remove their own rows via `DATABASE_URL`. Avoid other slow calls
+while testing because the execution counter is shared. Re-run the startup command after changing application
 code to refresh the running containers.
