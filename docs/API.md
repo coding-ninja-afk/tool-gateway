@@ -6,11 +6,188 @@ We run our checks from this file, so write it for someone who can't ask you. `br
 
 ## Gateway API
 
-_How an agent identifies itself, how idempotency keys are sent, your main endpoints with one example request each, and the status code and error shape for every case._
+Agent calls require:
+- X-Agent-ID: agent identity which required for invoke and get call. Caller defined string.
+- Idempotency-Key: unique key per logical call, scoped to the agent.
+Registry and permission endpoints are trusted administrative endpoints for this exercise.
+
+### GET /health
+
+Response (200):
+
+```json
+{"status": "ok", "database": "ok"}
+```
+Return 503 if the database is unavailable.
+
+### POST /tools
+Registere a tool.
+
+| Field | Type | Required | Default |
+|---|---|---|---|
+| name | string | Yes | — |
+| url | string (HTTP/HTTPS) | Yes | — |
+| input_schema | object | Yes | — |
+| output_schema | object | No | {"type": "object"} |
+| timeout_seconds | number > 0 | No | Env default (5s) |
+| max_concurrency | integer > 0 | No | 5 |
+| supports_idempotency | boolean | No | false |
+| filters | string[] | No | [] |
+
+Available filters:
+
+- `url_guard`: reject unsafe input URLs.
+- `input_injection`: SQL, shell and traversal checks.
+- `pii_masking`: mask emails and phone numbers.
+- `output_injection`: block suspicious prompt instructions.
+
+Example:
+
+```json
+{
+  "name": "hostile",
+  "url": "http://tools:8001/hostile",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "url": {"type": "string"}
+    },
+    "required": ["url"]
+  },
+  "filters": ["url_guard", "output_injection"],
+  "supports_idempotency": true
+}
+```
+201: returns registered tool with ID and defaults.
+409: duplicate name. 
+422: invalid configuration/schema/filter.
+
+### GET /tools
+
+Returns 200 with registered tool configurations, excluding credentials.
+
+### PUT /agents/{agent_id}/permissions
+
+Request:
+```json
+{"tools": ["tool_A", "tool_B"]}
+```
+Returns 200 with the updated permissions. Create the agent if needed and replace it's existing permissions. Unkown tools return 404.
+
+### POST /tools/{tool_name}/invoke
+
+Required headers: `X-Agent-ID`, `Idempotency-Key`.
+
+Body: `input` (required object matching the registered input schema).
+
+Example: `POST /tools/hostile/invoke`
+
+```json
+{"input": {"delay": 1}}
+```
+
+200:
+
+```json
+{
+  "call_id": "random_uuid",
+  "status": "succeeded",
+  "result": {"message": "completed"},
+  "attempts": 1
+}
+```
+- Same agent/key/tool/input: replay original status and response.
+- In-flight duplicate: wait for original result.
+- Different input or tool with same key: 409.
+- Wait deadline exceeded: 202 with call_id and current status; poll GET /calls/{call_id}.
+- Duplicates do not consume quota or execute again.
+
+### GET /calls/{call_id}
+
+`X-Agent-ID` required.
+
+Example: `GET /calls/random_uuid`
+
+200: call_id, status, attempts, plus result or error and original HTTP status when terminal.
+
+Statuses: pending, running, succeeded, failed, unknown.
+
+404: unknown call. 403: caller is not the owner.
+
+### GET /audit/verify
+
+No parameters. Returns 200 with verification result.
+
+```json
+{"ok": true, "checked": 100}
+```
+
+Or:
+
+```json
+{
+  "ok": false,
+  "broken_sequence": 42,
+  "reason": "hash_mismatch"
+}
+```
+
+### Errors
+
+Common response:
+
+{"error": {"code": "tool_busy", "message": "Tool is busy"}}
+
+- 400: malformed request or blocked input
+- 403: permission denied
+- 404: tool or call not found
+- 409: idempotency conflict or duplicate tool
+- 413: request too large
+- 422: schema validation failure
+- 429: rate limit exceeded
+- 502: downstream failure, unsafe output or unknown outcome
+- 503: tool busy, circuit open or service unavailable
+- 504: downstream timeout
+
+Terminal execution errors also include call_id,
+status and attempts.
 
 ## Tool contract
 
-_What the gateway sends each stub tool, and what it expects back._
+Gateway sends POST to the registered URL with:
+
+- Content-Type: application/json
+- X-Request-ID: request tracing ID
+- X-Call-ID: persistent call ID
+- Idempotency-Key: persistent call ID, unchanged across retries
+
+Body contains tool input directly, without the outer input envelope.
+
+Stub base URL: `http://tools:8001`
+
+| Endpoint | Input | Output/behavior |
+|---|---|---|
+| /slow | delay: number, optional, default 1, range 0–10s | Delayed success |
+| /flaky | {} | Success or 5xx, default failure rate 30% |
+| /personal-data | {} | Fake name, email, phone |
+| /hostile | url: required string | Normal or hostile output |
+| /destructive | record_id: required string | Simulated deletion |
+
+Example downstream request to /slow:
+
+```json
+{"delay": 1}
+```
+
+Success (200):
+
+```json
+{"message": "completed"}
+```
+
+Successful responses are JSON objects. Retry transient 5xx, connection errors and timeouts when safe. No retries on 4xx.
+
+Idempotent tools deduplicate by call ID. Test controls and counters will be documented when implemented.
 
 ## Changelog
 
