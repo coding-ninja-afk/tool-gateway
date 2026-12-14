@@ -1,0 +1,57 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway
+      POSTGRES_DB: gateway
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gateway"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  gateway:
+    build: .
+    command: uvicorn gateway:app --host 0.0.0.0 --port 8000 --workers 1 --log-level warning --no-access-log
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://gateway:gateway@db:5432/gateway}
+      TIMEOUT_SECONDS: ${TIMEOUT_SECONDS:-5}
+      RETRY_COUNT: ${RETRY_COUNT:-2}
+      RATE_LIMIT: ${RATE_LIMIT:-10}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=6)"]
+      interval: 10s
+      start_period: 10s
+      start_interval: 1s
+
+  tools:
+    build: .
+    command: uvicorn tools:app --host 0.0.0.0 --port 8001 --workers 1 --log-level warning --no-access-log
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=2)"]
+      interval: 10s
+      start_period: 10s
+      start_interval: 1s
+
+  tests:
+    profiles: [test]
+    build: .
+    command: pytest -q
+    depends_on:
+      gateway:
+        condition: service_healthy
+      tools:
+        condition: service_healthy
+
+volumes:
+  pgdata:

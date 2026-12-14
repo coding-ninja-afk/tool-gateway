@@ -6,6 +6,8 @@ We run our checks from this file, so write it for someone who can't ask you. `br
 
 ## Gateway API
 
+The gateway and stub service preserve a nonempty `X-Request-ID` header when provided and generate a UUID otherwise. Both return the ID in the `X-Request-ID` response header.
+
 Agent calls require:
 - X-Agent-ID: agent identity which required for invoke and get call. Caller defined string.
 - Idempotency-Key: unique key per logical call, scoped to the agent.
@@ -18,7 +20,7 @@ Response (200):
 ```json
 {"status": "ok", "database": "ok"}
 ```
-Return 503 if the database is unavailable.
+If the database is unavailable, return HTTP 503 with `{"error":{"code":"unavailable","message":"Database unavailable"}}`.
 
 ### POST /tools
 Registere a tool.
@@ -80,7 +82,7 @@ Required headers: `X-Agent-ID`, `Idempotency-Key`.
 
 Body: `input` (required object matching the registered input schema).
 
-Example: `POST /tools/hostile/invoke`
+Example: `POST /tools/slow/invoke`
 
 ```json
 {"input": {"delay": 1}}

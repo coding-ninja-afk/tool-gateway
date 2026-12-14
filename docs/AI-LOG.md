@@ -10,7 +10,21 @@ We're not counting how often you used AI. We want to see that you checked its wo
 
 **What I asked for**
 
-I let it go through the README.md and briefs and present the understanding just make sure if it aligns with what I am thinking
+I let it go through the README.md and briefs and present the understanding just make sure if it aligns with what I am thinking and then initial scaffolding of the project on top of API and Design document.
+
+
+**What it got wrong**
+
+It generated Dockerfile copied existing Python files, and .dockerignore excluded future SQL files.
+
+**How I caught it**
+
+During quick code review after change.
+
+**What I changed**
+
+Use COPY .. with default exclusion, so new modules and SQL files are included automatically.
+
 
 ## Entry 1
 
