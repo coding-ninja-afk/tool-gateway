@@ -6,6 +6,10 @@ We run our checks from this file, so write it for someone who can't ask you. `br
 
 ## Gateway API
 
+Final scope: features 1–7 are implemented. Safety filters
+are accepted as configuration but not enforced. Only the
+slow and flaky stub tools are implemented.
+
 The gateway and stub service preserve a nonempty `X-Request-ID` header when provided and generate a UUID otherwise. Both return the ID in the `X-Request-ID` response header.
 
 Agent calls require:

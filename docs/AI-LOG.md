@@ -113,4 +113,5 @@ Separated downstream outcomes from slot cleanup and added regression tests.
 
 ## Decisions I made myself
 
-_The important choices you made rather than the AI, and why. Three to five bullets._
+- Used a fixed rate-limit window and single-worker concurrency controls to keep the architecture simple.
+- Chose conservative unknown outcomes instead of unsafe retries.

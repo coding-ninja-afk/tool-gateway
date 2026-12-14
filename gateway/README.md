@@ -92,3 +92,35 @@ This runs pytest with HTTPX against the Compose services. Integration tests use
 unique names and remove their own rows via `DATABASE_URL`. Avoid other slow calls
 while testing because the execution counter is shared. Re-run the startup command after changing application
 code to refresh the running containers.
+
+## Decisions and trade-offs
+
+- PostgreSQL for durable state and atomic admission without Redis.
+- Fixed-window rate limiting for simplicity, accepting boundary bursts.
+- Downstream idempotency for safe retries and crash recovery.
+- Single-worker concurrency controls to avoid distributed coordination.
+- Serialized audit writes for chain consistency, at the cost of throughput.
+
+## What I cut, and why
+
+- Safety filters and remaining stub tools: prioritized correctness of the core execution flow.
+- Background calls, webhooks, human approval and credential management: time constraint.
+- Audit pagination and incremental verification: full-chain verification is sufficient for the current scope.
+- Performance target: prioritized functional and concurrency tests.
+
+## Performance numbers
+
+- 50 concurrent requests: 10 successful, 40 rate-limited.
+- 20 concurrent slow requests: peak downstream concurrency of 5.
+- 44 integration and unit tests passed.
+
+The sustained 200 requests/sec benchmark was not performed. No throughput or p95 latency claims.
+
+## What I'd do before production
+
+- Implement the complete input/output safety filter pipeline.
+- Add real authentication, administrative authorization and encrypted credentials.
+- Protect stored inputs and responses with appropriate encryption and retention policies.
+- Add distributed execution ownership and concurrency controls.
+- Use externally protected audit checkpoints.
+- Add load testing, metrics and operational alerting.

@@ -76,6 +76,8 @@ Same key and input: return stored result or wait for the running call. Different
 
 - No UI, real authentication, Redis, ORM.
 - Single-worker and trusted registry assumption.
+- Cut features 8-13 due to time constraints.
+- Tail-deletion detection is implemented, but the full audit-at-scale feature is not done.
 
 ## Changes during the day
 
