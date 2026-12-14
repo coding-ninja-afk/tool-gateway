@@ -89,6 +89,7 @@ Same key and input: return stored result or wait for the running call. Different
 - Policy engine - 10 points.
 - Idempotency - 10 points.
 - Retries - 6 points.
+- Crash safety - 10 points.
 - Tamper-evident audit log - 10 points.
 - Concurrency controls - 10 points.
 
