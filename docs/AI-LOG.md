@@ -10,6 +10,12 @@ We're not counting how often you used AI. We want to see that you checked its wo
 
 **What I asked for**
 
+I let it go through the README.md and briefs and present the understanding just make sure if it aligns with what I am thinking
+
+## Entry 1
+
+**What I asked for**
+
 _One line._
 
 **What it got wrong**
