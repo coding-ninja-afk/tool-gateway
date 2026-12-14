@@ -29,6 +29,21 @@ guarantee, a 5xx response or timeout ends the call as `unknown` and returns HTTP
 may have completed its action even if the gateway never received a response.
 Backoff starts at 100 ms and doubles after each failure.
 
+### Audit history
+
+[`GET /audit/verify`](http://localhost:8000/audit/verify) checks the SHA-256 chain
+and its stored head in one database snapshot. Each new attempt after the first
+records a retry. Each completed call records one terminal event, including
+failures and unknown outcomes. Replays reuse that event. Rejections record a
+reason without reserving a call ID.
+
+The audit copy masks input strings, sensitive fields and large integers, and
+scrubs email and phone patterns from identifiers and field names. It omits raw
+tool results, headers and error messages. These heuristics can miss personal
+data. The operational calls table still holds the original input and response
+for recovery and replay. Audit events survive deletion of operational rows.
+Someone able to rewrite the entire chain and head can defeat verification.
+
 The stubs store completed effects by call UUID in PostgreSQL. The slow stub delays
 its first acknowledgement after recording the effect. The flaky stub fails 30%
 of requests by default. Register `http://tools:8001/flaky?fail_first=2` for two

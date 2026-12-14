@@ -474,3 +474,93 @@ def test_connection_refused_retries_without_dispatch(api, agent):
     assert_error(response, 502, "downstream_failure")
     assert response.json()["attempts"] == 3
     assert response.json()["status"] == "failed"
+
+
+def verify(client):
+    response = client.get("/audit/verify")
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_concurrent_audit_writes_and_cleanup(isolated_db):
+    with service_process(isolated_db) as (client, _):
+        register(client, "writer", "writer")
+        assert verify(client) == {"ok": True, "checked": 0}
+        within_one_minute(5)
+        with ThreadPoolExecutor(1) as workers:
+            batch = workers.submit(simultaneous, client, "writer", list(map(str, range(50))), 0.1)
+            while not batch.done():
+                assert verify(client)["ok"]
+                time.sleep(0.02)
+            responses = batch.result()
+        assert sum(r.status_code == 200 for r in responses) == 10
+        assert sum(r.status_code == 429 for r in responses) == 40
+        assert verify(client) == {"ok": True, "checked": 50}
+        assert db_value("SELECT count(DISTINCT previous_hash) FROM audit_events",
+                        database_url=isolated_db) == 50
+        assert db_value("SELECT count(*) FROM audit_events WHERE event_data->>'event'='rejected'",
+                        database_url=isolated_db) == 40
+        db_value("DELETE FROM calls", database_url=isolated_db)
+        assert verify(client) == {"ok": True, "checked": 50}
+
+
+@pytest.mark.parametrize("tamper,sequence,reason", [
+    ("UPDATE audit_events SET event_data='{}' WHERE sequence=2", 2, "hash_mismatch"),
+    ("UPDATE audit_events SET call_id=gen_random_uuid() WHERE sequence=3", 3, "hash_mismatch"),
+    ("DELETE FROM audit_events WHERE sequence=2", 2, "sequence_gap"),
+    ("DELETE FROM audit_events WHERE sequence>=3", 3, "sequence_gap"),
+    ("UPDATE audit_head SET current_hash='changed'", 5, "head_mismatch"),
+])
+def test_audit_tampering(isolated_db, tamper, sequence, reason):
+    with service_process(isolated_db) as (client, _):
+        register(client, "audit", "audit")
+        for _ in range(5):
+            assert invoke(client, "audit", "audit").status_code == 200
+        assert verify(client) == {"ok": True, "checked": 5}
+        db_value(tamper, database_url=isolated_db)
+        assert verify(client) == {"ok": False, "broken_sequence": sequence, "reason": reason}
+
+
+def test_audit_privacy_and_outcomes(isolated_db):
+    import json
+
+    with service_process(isolated_db, retries=1) as (client, _):
+        tool = {"name": "audit", "url": "http://tools:8001/flaky?fail_first=3",
+                "supports_idempotency": True, "input_schema": {"type": "object"}}
+        assert client.post("/tools", json=tool).status_code == 201
+        agent = "fake@example.org"
+        headers = {"X-Agent-ID": agent, "Idempotency-Key": "secret-key"}
+        body = {"input": {"people": [{"name": "Fake Person", "email": agent,
+                                      "phone": 1234567890}], "token": "test-secret",
+                          "text": "Call +1 555 010 1234", "quantity": 3}}
+        path = "/tools/audit/invoke"
+        assert client.post(path, headers=headers, json=body).status_code == 403
+        assert permissions(client, agent, ["audit"]).status_code == 200
+        failed = client.post(path, headers=headers, json=body)
+        assert failed.status_code == 502
+        assert client.post(path, headers=headers, json=body).content == failed.content
+        raw = db_value("SELECT json_agg(a ORDER BY sequence)::text FROM audit_events a",
+                       database_url=isolated_db)
+        for value in (agent, "Fake Person", "1234567890", "555 010", "test-secret", "secret-key"):
+            assert value not in raw
+        rows = json.loads(raw)
+        events = [row["event_data"] for row in rows]
+        assert [e["event"] for e in events] == ["rejected", "retry", "failed"]
+        assert [e["attempts"] for e in events] == [0, 2, 2]
+        assert events[0]["reason"] == "permission_denied"
+        assert events[1]["reason"] == "http_503"
+        assert events[2]["input"]["quantity"] == 3
+        assert rows[1]["call_id"] == rows[2]["call_id"] == failed.json()["call_id"]
+        assert verify(client) == {"ok": True, "checked": 3}
+
+
+def test_terminal_state_rolls_back_if_audit_insert_fails(isolated_db):
+    with service_process(isolated_db) as (client, _):
+        register(client, "atomic", "atomic")
+        db_value("ALTER TABLE audit_events ADD CHECK (false)", database_url=isolated_db)
+        assert invoke(client, "atomic", "atomic").status_code == 500
+        assert db_value(
+            "SELECT status FROM calls WHERE http_status IS NULL AND response IS NULL",
+            database_url=isolated_db,
+        ) == "running"
+        assert verify(client) == {"ok": True, "checked": 0}

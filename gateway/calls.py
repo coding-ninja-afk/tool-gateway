@@ -3,6 +3,8 @@ from time import monotonic
 
 from fastapi.responses import JSONResponse
 
+import audit
+
 
 class RateLimited(Exception):
     pass
@@ -56,10 +58,33 @@ async def replay(pool, agent, key, tool_id, payload):
     return JSONResponse(row["response"], row["http_status"])
 
 
+async def start_attempt(pool, call_id, retry_reason):
+    async with pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            """UPDATE calls c SET status='running', attempts=c.attempts+1
+               FROM tools t WHERE c.call_id=$1 AND c.tool_id=t.id AND c.attempts < c.max_attempts
+               RETURNING c.attempts, c.agent_id, c.input, t.name""",
+            call_id,
+        )
+        if row["attempts"] > 1:
+            await audit.append(
+                conn, "retry", call_id=call_id, agent_id=row["agent_id"], tool=row["name"],
+                payload=row["input"], attempts=row["attempts"], reason=retry_reason,
+            )
+        return row["attempts"]
+
+
 async def finish(pool, call_id, http_status, body):
-    stored = await pool.fetchval(
-        """UPDATE calls SET status=$2, http_status=$3, response=$4, finished_at=now()
-           WHERE call_id=$1 RETURNING response""",
-        call_id, body["status"], http_status, body,
-    )
-    return JSONResponse(stored, http_status)
+    async with pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            """UPDATE calls c SET status=$2, http_status=$3, response=$4, finished_at=now()
+               FROM tools t WHERE c.call_id=$1 AND c.tool_id=t.id
+               RETURNING c.response, c.agent_id, c.input, c.created_at, c.attempts, t.name""",
+            call_id, body["status"], http_status, body,
+        )
+        await audit.append(
+            conn, body["status"], call_id=call_id, agent_id=row["agent_id"], tool=row["name"],
+            payload=row["input"], attempts=row["attempts"], http_status=http_status,
+            started_at=row["created_at"].isoformat(), reason=body.get("error", {}).get("code"),
+        )
+    return JSONResponse(row["response"], http_status)

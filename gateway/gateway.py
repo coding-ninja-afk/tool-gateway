@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 from referencing.exceptions import Unresolvable
 
+import audit
 import calls
 from request_logging import log_request
 from schemas import check_schema, constraint_message, validator
@@ -68,20 +69,36 @@ async def health(request: Request):
     return {"status": "ok", "database": "ok"}
 
 
-def error(http_status, code, message, **extra):
-    return JSONResponse(
-        status_code=http_status, content={"error": {"code": code, "message": message}, **extra}
+@app.get("/audit/verify")
+async def verify_audit():
+    return await audit.verify(app.state.pool)
+
+
+async def reject(request, http_status, code, message, conn=None):
+    event = dict(
+        agent_id=request.headers.get("X-Agent-ID", ""),
+        tool=request.path_params.get("tool_name", ""),
+        payload=getattr(request.state, "audit_input", None),
+        route=request.scope["route"].path, attempts=0, http_status=http_status, reason=code,
     )
+    if conn is None:
+        async with app.state.pool.acquire() as db, db.transaction():
+            await audit.append(db, "rejected", **event)
+    else:
+        await audit.append(conn, "rejected", **event)
+    return JSONResponse(status_code=http_status, content={"error": {"code": code, "message": message}})
 
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request: Request, exc: RequestValidationError):
+    if "tool_name" in request.path_params and isinstance(exc.body, dict):
+        request.state.audit_input = exc.body.get("input")
     issue = exc.errors()[0]
     field = ".".join(map(str, issue["loc"]))
     malformed = issue["type"] == "json_invalid" or issue["loc"][0] == "header"
     if malformed:
-        return error(400, "malformed_request", f"{field}: {issue['msg']}")
-    return error(422, "schema_validation_failure", f"{field}: {issue['msg']}")
+        return await reject(request, 400, "malformed_request", f"{field}: {issue['msg']}")
+    return await reject(request, 422, "schema_validation_failure", f"{field}: {issue['msg']}")
 
 
 class Tool(BaseModel):
@@ -105,7 +122,7 @@ class Tool(BaseModel):
 
 
 @app.post("/tools", status_code=201)
-async def register_tool(tool: Tool):
+async def register_tool(tool: Tool, request: Request):
     row = await app.state.pool.fetchrow(
         """INSERT INTO tools (name, url, input_schema, output_schema, timeout_seconds,
                               max_concurrency, supports_idempotency, filters)
@@ -115,7 +132,7 @@ async def register_tool(tool: Tool):
         tool.max_concurrency, tool.supports_idempotency, tool.filters,
     )
     if row is None:
-        return error(409, "duplicate_tool", "Tool name already registered")
+        return await reject(request, 409, "duplicate_tool", "Tool name already registered")
     return dict(row)
 
 
@@ -129,14 +146,14 @@ class Permissions(BaseModel):
 
 
 @app.put("/agents/{agent_id}/permissions")
-async def replace_permissions(agent_id: str, body: Permissions):
+async def replace_permissions(agent_id: str, body: Permissions, request: Request):
     names = list(dict.fromkeys(body.tools))
     if not agent_id.strip():
-        return error(422, "schema_validation_failure", "Agent ID cannot be blank")
+        return await reject(request, 422, "schema_validation_failure", "Agent ID cannot be blank")
     async with app.state.pool.acquire() as conn, conn.transaction():
         rows = await conn.fetch("SELECT id FROM tools WHERE name = ANY($1::text[])", names)
         if len(rows) != len(names):
-            return error(404, "tool_not_found", "Unknown tool in permission list")
+            return await reject(request, 404, "tool_not_found", "Unknown tool in permission list", conn)
         # Lock the agent row until commit so concurrent replacements cannot merge.
         await conn.execute("INSERT INTO agents VALUES ($1) ON CONFLICT DO NOTHING", agent_id)
         await conn.fetchval("SELECT agent_id FROM agents WHERE agent_id=$1 FOR UPDATE", agent_id)
@@ -158,6 +175,7 @@ async def invoke(
     x_agent_id: str = Header(pattern=r"\S"),
     idempotency_key: str = Header(pattern=r"\S"),
 ):
+    request.state.audit_input = body.input
     tool = await app.state.pool.fetchrow(
         """SELECT t.*, p.agent_id IS NOT NULL AS allowed
            FROM tools t LEFT JOIN agent_permissions p ON p.tool_id=t.id AND p.agent_id=$2
@@ -165,16 +183,16 @@ async def invoke(
         tool_name, x_agent_id,
     )
     if tool is None:
-        return error(404, "tool_not_found", "Unknown tool")
+        return await reject(request, 404, "tool_not_found", "Unknown tool")
     if not tool["allowed"]:
-        return error(403, "permission_denied", "Agent cannot call this tool")
+        return await reject(request, 403, "permission_denied", "Agent cannot call this tool")
 
     try:
         issue = next(validator(tool["input_schema"]).iter_errors(body.input), None)
     except (Unresolvable, RecursionError):
-        return error(422, "schema_validation_failure", "Cannot resolve input schema")
+        return await reject(request, 422, "schema_validation_failure", "Cannot resolve input schema")
     if issue:
-        return error(422, "schema_validation_failure", constraint_message(issue, "input"))
+        return await reject(request, 422, "schema_validation_failure", constraint_message(issue, "input"))
 
     pool = app.state.pool
     try:
@@ -182,11 +200,11 @@ async def invoke(
             pool, x_agent_id, idempotency_key, tool["id"], body.input, RATE_LIMIT, RETRY_COUNT + 1
         )
     except calls.RateLimited:
-        return error(429, "rate_limit_exceeded", "Rate limit exceeded")
+        return await reject(request, 429, "rate_limit_exceeded", "Rate limit exceeded")
     if call_id is None:
         response = await calls.replay(pool, x_agent_id, idempotency_key, tool["id"], body.input)
         if response is None:
-            return error(409, "idempotency_conflict", "Key already used with another tool or input")
+            return await reject(request, 409, "idempotency_conflict", "Key already used with another tool or input")
         return response
 
     return await execute(call_id, request.state.request_id)
@@ -214,16 +232,13 @@ async def execute(call_id, request_id):
     if call["status"] == "running" and (not safe or attempts >= call["max_attempts"]):
         return await failure(502, "unknown_outcome", "Interrupted tool call", "unknown")
 
+    retry_reason = "interrupted"
     while attempts < call["max_attempts"]:
         if attempts:
             await asyncio.sleep(0.1 * 2 ** (attempts - 1))
         # Commit the dispatch marker before sending any bytes. Never hold a
         # connection while waiting for HTTP or sleeping between attempts.
-        attempts = await pool.fetchval(
-            """UPDATE calls SET status='running', attempts=attempts+1
-               WHERE call_id=$1 AND attempts < max_attempts RETURNING attempts""",
-            call_id,
-        )
+        attempts = await calls.start_attempt(pool, call_id, retry_reason)
         try:
             async with asyncio.timeout(call["timeout_seconds"]):
                 response = await app.state.client.post(
@@ -234,11 +249,13 @@ async def execute(call_id, request_id):
             if not isinstance(result, dict):
                 return await failure(502, "downstream_failure", "Expected a JSON object")
         except httpx.HTTPStatusError as exc:
+            retry_reason = f"http_{exc.response.status_code}"
             if exc.response.is_server_error and not safe:
                 return await failure(502, "unknown_outcome", "Tool outcome unknown", "unknown")
             if not exc.response.is_server_error or attempts >= call["max_attempts"]:
                 return await failure(502, "downstream_failure", "Tool call failed")
         except (TimeoutError, httpx.TransportError) as exc:
+            retry_reason = type(exc).__name__
             # A failed connection setup is safe to retry even without deduplication.
             if not safe and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
                 return await failure(502, "unknown_outcome", "Tool outcome unknown", "unknown")
@@ -256,15 +273,15 @@ async def execute(call_id, request_id):
 
 
 @app.get("/calls/{call_id}")
-async def get_call(call_id: UUID, x_agent_id: str = Header(pattern=r"\S")):
+async def get_call(call_id: UUID, request: Request, x_agent_id: str = Header(pattern=r"\S")):
     row = await app.state.pool.fetchrow(
         "SELECT agent_id, status, attempts, http_status, response FROM calls WHERE call_id=$1",
         call_id,
     )
     if row is None:
-        return error(404, "call_not_found", "Unknown call")
+        return await reject(request, 404, "call_not_found", "Unknown call")
     if row["agent_id"] != x_agent_id:
-        return error(403, "permission_denied", "Call belongs to another agent")
+        return await reject(request, 403, "permission_denied", "Call belongs to another agent")
     if row["http_status"] is not None:
         return {**row["response"], "http_status": row["http_status"]}
     return {"call_id": str(call_id), "status": row["status"], "attempts": row["attempts"]}

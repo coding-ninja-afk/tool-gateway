@@ -81,6 +81,16 @@ Reviewed retry and failure handling.
 
 Mark ambiguous 5xx outcomes as unknown without retrying. Added a regression test.
 
+## Entry 5
+
+**What I asked for**
+
+Implement tamper-evident audit logging and verification.
+
+**What it got wrong**
+
+No issues found.
+
 ---
 
 ## Decisions I made myself

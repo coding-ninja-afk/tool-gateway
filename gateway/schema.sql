@@ -46,3 +46,20 @@ CREATE TABLE IF NOT EXISTS calls (
 -- Existing single-attempt calls had no retry allowance.
 ALTER TABLE calls ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 1
     CHECK (max_attempts > 0);
+
+CREATE TABLE IF NOT EXISTS audit_head (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    sequence bigint NOT NULL,
+    current_hash text NOT NULL
+);
+INSERT INTO audit_head (sequence, current_hash)
+VALUES (0, repeat('0', 64)) ON CONFLICT DO NOTHING;
+
+-- History must survive cleanup of the operational calls, agents and tools.
+CREATE TABLE IF NOT EXISTS audit_events (
+    sequence bigint PRIMARY KEY,
+    call_id uuid,
+    event_data jsonb NOT NULL,
+    previous_hash text NOT NULL,
+    current_hash text NOT NULL
+);
