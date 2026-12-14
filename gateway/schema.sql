@@ -19,3 +19,26 @@ CREATE TABLE IF NOT EXISTS agent_permissions (
     tool_id bigint REFERENCES tools ON DELETE CASCADE,
     PRIMARY KEY (agent_id, tool_id)
 );
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+    agent_id text REFERENCES agents ON DELETE CASCADE,
+    tool_id bigint REFERENCES tools ON DELETE CASCADE,
+    window_start timestamptz NOT NULL,
+    used integer NOT NULL CHECK (used > 0),
+    PRIMARY KEY (agent_id, tool_id, window_start)
+);
+
+CREATE TABLE IF NOT EXISTS calls (
+    call_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id text NOT NULL REFERENCES agents,
+    tool_id bigint NOT NULL REFERENCES tools,
+    idempotency_key text NOT NULL,
+    input jsonb NOT NULL,
+    status text NOT NULL CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'unknown')),
+    attempts integer NOT NULL DEFAULT 0,
+    http_status integer,
+    response jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz,
+    UNIQUE (agent_id, idempotency_key)
+);

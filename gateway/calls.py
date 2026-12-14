@@ -1,0 +1,65 @@
+import asyncio
+from time import monotonic
+
+from fastapi.responses import JSONResponse
+
+
+class RateLimited(Exception):
+    pass
+
+
+async def reserve(pool, agent, key, tool_id, payload, limit):
+    async with pool.acquire() as conn, conn.transaction():
+        # A competing insert waits for the winner to commit or roll back.
+        call_id = await conn.fetchval(
+            """INSERT INTO calls (agent_id, idempotency_key, tool_id, input, status, attempts)
+               VALUES ($1, $2, $3, $4, 'running', 1)
+               ON CONFLICT (agent_id, idempotency_key) DO NOTHING RETURNING call_id""",
+            agent, key, tool_id, payload,
+        )
+        if call_id is None:
+            return None
+
+        used = await conn.fetchval(
+            """INSERT INTO rate_limits (agent_id, tool_id, window_start, used)
+               VALUES ($1, $2, date_trunc('minute', statement_timestamp()), 1)
+               ON CONFLICT (agent_id, tool_id, window_start) DO UPDATE
+               SET used = rate_limits.used + 1 WHERE rate_limits.used < $3
+               RETURNING used""",
+            agent, tool_id, limit,
+        )
+        if used is None:
+            # Escape the transaction so the rejected key is rolled back too.
+            raise RateLimited
+        return call_id
+
+
+async def replay(pool, agent, key, tool_id, payload):
+    row = await pool.fetchrow(
+        """SELECT call_id, status, http_status, response, tool_id=$3 AND input=$4 AS matches
+           FROM calls WHERE agent_id=$1 AND idempotency_key=$2""",
+        agent, key, tool_id, payload,
+    )
+    if not row["matches"]:
+        return None
+
+    deadline = monotonic() + 2
+    while row["http_status"] is None:
+        if monotonic() >= deadline:
+            return JSONResponse({"call_id": str(row["call_id"]), "status": row["status"]}, 202)
+        # Release the connection between polls so the executor can save its result.
+        await asyncio.sleep(0.05)
+        row = await pool.fetchrow(
+            "SELECT call_id, status, http_status, response FROM calls WHERE call_id=$1",
+            row["call_id"],
+        )
+    return JSONResponse(row["response"], row["http_status"])
+
+
+async def finish(pool, call_id, http_status, body):
+    stored = await pool.fetchval(
+        """UPDATE calls SET status=$2, http_status=$3, response=$4, finished_at=now()
+           WHERE call_id=$1 RETURNING response""",
+        call_id, body["status"], http_status, body,
+    )
+    return JSONResponse(stored, http_status)

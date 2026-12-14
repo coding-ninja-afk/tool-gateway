@@ -45,23 +45,23 @@ The timeout issue was caught during Codex's test run. I identified the validatio
 
 Instructed againt to fix the parameter collision, sanitized validation errors and added regression tests.
 
-## Entry 1
+## Entry 3
 
 **What I asked for**
 
-_One line._
+Implement persistent rate limiting and idempotency with concurrency and restart tests.
 
 **What it got wrong**
 
-_The bug, gap or bad decision._
+No issues found.
 
 **How I caught it**
 
-_A test failed, I read the code, my load test broke it, a stub tool exposed it…_
+n/a
 
 **What I changed**
 
-_One or two lines._
+Accepted JSONB equality instead of a separate request hash. No code corrections needed.
 
 ---
 

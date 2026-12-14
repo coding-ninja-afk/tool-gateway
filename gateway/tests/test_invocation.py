@@ -1,6 +1,10 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import os
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from threading import Barrier
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -22,7 +26,9 @@ def agent():
     async def cleanup():
         conn = await asyncpg.connect(os.environ["DATABASE_URL"])
         try:
-            await conn.execute("DELETE FROM agents WHERE agent_id=$1", name)
+            agents = [name, name + "-other"]
+            await conn.execute("DELETE FROM calls WHERE agent_id = ANY($1::text[])", agents)
+            await conn.execute("DELETE FROM agents WHERE agent_id = ANY($1::text[])", agents)
             await conn.execute("DELETE FROM tools WHERE name = ANY($1::text[])", [name, name + "-b"])
         finally:
             await conn.close()
@@ -47,10 +53,10 @@ def permissions(api, agent, names):
     return api.put(f"/agents/{agent}/permissions", json={"tools": names})
 
 
-def invoke(api, agent, tool, delay=0):
+def invoke(api, agent, tool, delay=0, key=None):
     return api.post(
         f"/tools/{tool}/invoke", json={"input": {"delay": delay}},
-        headers={"X-Agent-ID": agent, "Idempotency-Key": str(uuid4())},
+        headers={"X-Agent-ID": agent, "Idempotency-Key": key or str(uuid4())},
     )
 
 
@@ -115,6 +121,7 @@ def test_rejected_calls_never_execute(api, agent):
     assert_error(missing, 422, "schema_validation_failure")
     assert missing.json()["error"]["message"] == "input.delay: required"
     assert count() == before
+    assert db_value("SELECT count(*) FROM calls WHERE agent_id=$1", agent) == 0
 
 
 def test_replace_permissions_and_execute(api, agent):
@@ -163,10 +170,15 @@ def test_required_headers_and_timeout(api, agent):
         )
         assert_error(response, 400, "malformed_request")
     assert count() == before
-    response = invoke(api, agent, agent, 1)
+    response = invoke(api, agent, agent, 1, "timeout")
     assert_error(response, 504, "downstream_timeout")
     assert response.json()["status"] == "failed"
     assert response.json()["attempts"] == 1
+    replay = invoke(api, agent, agent, 1, "timeout")
+    assert replay.status_code == 504 and replay.content == response.content
+    assert lookup(api, agent, response.json()["call_id"]).json() == {
+        **response.json(), "http_status": 504
+    }
     assert count() == before + 1
 
 
@@ -175,3 +187,148 @@ def test_downstream_failure_code(api, agent):
     assert api.post("/tools", json=tool).status_code == 201
     assert permissions(api, agent, [agent]).status_code == 200
     assert_error(invoke(api, agent, agent), 502, "downstream_failure")
+
+
+def db_value(sql, *args):
+    async def query():
+        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        try:
+            return await conn.fetchval(sql, *args)
+        finally:
+            await conn.close()
+
+    return asyncio.run(query())
+
+
+def lookup(api, agent, call_id):
+    return api.get(f"/calls/{call_id}", headers={"X-Agent-ID": agent})
+
+
+def register(api, agent, *names):
+    for name in names:
+        assert api.post("/tools", json=slow(name)).status_code == 201
+    assert permissions(api, agent, list(names)).status_code == 200
+
+
+def within_one_minute(seconds):
+    remaining = 60 - float(db_value("SELECT extract(second FROM clock_timestamp())"))
+    if remaining < seconds:
+        time.sleep(remaining + 0.1)
+
+
+def simultaneous(api, agent, keys, delay=0):
+    barrier = Barrier(len(keys), timeout=10)
+
+    def send(key):
+        barrier.wait()
+        return invoke(api, agent, agent, delay, key)
+
+    with ThreadPoolExecutor(max_workers=len(keys)) as workers:
+        return list(workers.map(send, keys))
+
+
+def test_50_simultaneous_requests(api, agent):
+    other = agent + "-b"
+    register(api, agent, agent, other)
+    within_one_minute(5)
+    before = count()
+    responses = simultaneous(api, agent, [str(i) for i in range(50)])
+    accepted = [i for i, r in enumerate(responses) if r.status_code == 200]
+    rejected = [i for i, r in enumerate(responses) if r.status_code == 429]
+    assert len(accepted) == 10 and len(rejected) == 40
+    for i in rejected:
+        assert_error(responses[i], 429, "rate_limit_exceeded")
+    assert count() == before + 10
+    assert db_value("SELECT count(*) FROM calls WHERE agent_id=$1", agent) == 10
+    assert db_value("SELECT used FROM rate_limits WHERE agent_id=$1", agent) == 10
+
+    # A full bucket still allows replay. A rejected key remains free for another tool.
+    i = accepted[0]
+    assert invoke(api, agent, agent, key=str(i)).content == responses[i].content
+    assert invoke(api, agent, other, key=str(rejected[0])).status_code == 200
+    assert count() == before + 11
+
+
+def test_concurrent_duplicates_and_conflicts(api, agent):
+    other = agent + "-b"
+    register(api, agent, agent, other)
+    before = count()
+    responses = simultaneous(api, agent, ["same"] * 20, delay=0.5)
+    first = responses[0]
+    assert first.status_code == 200
+    assert all(r.status_code == 200 and r.content == first.content for r in responses)
+    assert invoke(api, agent, agent, 0.5, "same").content == first.content
+    assert_error(invoke(api, agent, agent, 0, "same"), 409, "idempotency_conflict")
+    assert_error(invoke(api, agent, other, 0.5, "same"), 409, "idempotency_conflict")
+    assert count() == before + 1
+    assert db_value("SELECT count(*) FROM calls WHERE agent_id=$1", agent) == 1
+    assert db_value("SELECT sum(used) FROM rate_limits WHERE agent_id=$1", agent) == 1
+
+    call_id = first.json()["call_id"]
+    assert lookup(api, agent, call_id).json() == {**first.json(), "http_status": 200}
+    assert_error(lookup(api, agent, uuid4()), 404, "call_not_found")
+    second = agent + "-other"
+    assert permissions(api, second, [agent]).status_code == 200
+    assert_error(lookup(api, second, call_id), 403, "permission_denied")
+    assert invoke(api, second, agent, 0, "same").status_code == 200
+    assert count() == before + 2
+
+
+def test_wait_deadline_and_poll(api, agent):
+    register(api, agent, agent)
+    before = count()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(invoke, api, agent, agent, 3, "long") for _ in range(2)]
+        results = as_completed(futures)
+        waiting = next(results).result()
+        assert waiting.status_code == 202
+        call_id = waiting.json()["call_id"]
+        assert waiting.json()["status"] == "running"
+        assert lookup(api, agent, call_id).json() == {
+            "call_id": call_id, "status": "running", "attempts": 1
+        }
+        assert_error(invoke(api, agent, agent, 0, "long"), 409, "idempotency_conflict")
+        completed = next(results).result()
+    assert completed.status_code == 200
+    assert lookup(api, agent, call_id).json() == {**completed.json(), "http_status": 200}
+    assert count() == before + 1
+
+
+@contextmanager
+def gateway_process():
+    # Restart a private gateway in the test container without Docker socket access.
+    proc = subprocess.Popen(["uvicorn", "gateway:app", "--port", "8099", "--workers", "1"])
+    try:
+        with httpx.Client(base_url="http://127.0.0.1:8099") as client:
+            for _ in range(100):
+                if proc.poll() is not None:
+                    pytest.fail("Gateway exited during startup")
+                try:
+                    if client.get("/health").status_code == 200:
+                        break
+                except httpx.ConnectError:
+                    pass
+                time.sleep(0.05)
+            else:
+                pytest.fail("Gateway did not become healthy")
+            yield client
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_restart_preserves_quota_and_replay(agent):
+    with gateway_process() as client:
+        register(client, agent, agent)
+        within_one_minute(10)
+        before = count()
+        original = invoke(client, agent, agent, key="first")
+        assert original.status_code == 200
+        for _ in range(9):
+            assert invoke(client, agent, agent).status_code == 200
+    with gateway_process() as restarted:
+        replay = invoke(restarted, agent, agent, key="first")
+        assert replay.status_code == 200 and replay.content == original.content
+        assert_error(invoke(restarted, agent, agent), 429, "rate_limit_exceeded")
+        assert lookup(restarted, agent, original.json()["call_id"]).json()["http_status"] == 200
+        assert count() == before + 10

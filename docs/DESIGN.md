@@ -7,7 +7,7 @@ Due T+0:45. One page; bullets are fine. Update it at the end and say where you c
 - tools: name, URL, input/output schema, runtime settings, filters.
 - agents / agent_permissions: agent identity and allowed tools.
 - rate_limits: agent, tool, window, count.
-- calls: agent, tool, idempotency key, input/hash, status, attempts, result, timestamps.
+- calls: agent, tool, idempotency key, input (JSONB), status, attempts, result, timestamps.
 - audit_events: sequence, call ID, event data, previous hash, current hash.
 - audit_head: latest sequence and hash.
 
@@ -25,6 +25,7 @@ Due T+0:45. One page; bullets are fine. Update it at the end and say where you c
 Same key and input: return stored result or wait for the running call. Different input: 409.
 - States: pending, running, succeeded, failed, unknown.
 - Persist state and attempt count before calling the tool.
+- Compare tool ID and input using PostgreSQL JSONB equality instead of a separate request hash.
 - Pass call ID downstream for deduplication. Recover pending calls after restart; retry interrupted calls only when downstream deduplication is supported. Otherwise mark unknown.
 - Gateway alone cannot guarantee exactly-once external execution.
 
@@ -78,8 +79,13 @@ Same key and input: return stored result or wait for the running call. Different
 
 ## Changes during the day
 
-_The change request, answers from the chat that changed a decision, and anything else that changed._
+- Initial design.
+- Used JSONB equality instead of a separate request hash to simplify idempotency comparison.
 
 ## What I've proven
 
-_At the end: each feature, its points, and the test that proves it._
+- Tool registry - 4 points.
+- Policy engine - 10 points.
+- Idempotency - 10 points.
+
+Total: 24/100. 18 tests passed.

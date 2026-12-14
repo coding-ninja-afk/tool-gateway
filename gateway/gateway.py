@@ -4,7 +4,7 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID
 
 import asyncpg
 import httpx
@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 from referencing.exceptions import Unresolvable
 
+import calls
 from request_logging import log_request
 from schemas import check_schema, constraint_message, validator
 
@@ -22,6 +23,8 @@ DB_HEALTH_TIMEOUT_SECONDS = 3
 TIMEOUT_SECONDS = float(os.getenv("TIMEOUT_SECONDS", "5"))
 RETRY_COUNT = int(os.getenv("RETRY_COUNT", "2"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT", "10"))
+if RATE_LIMIT < 1:
+    raise ValueError("RATE_LIMIT must be positive")
 
 
 async def configure_connection(conn):
@@ -163,13 +166,33 @@ async def invoke(
     if issue:
         return error(422, "schema_validation_failure", constraint_message(issue, "input"))
 
-    call_id = str(uuid4())
-    failed = {"call_id": call_id, "status": "failed", "attempts": 1}
+    pool = app.state.pool
+    try:
+        call_id = await calls.reserve(
+            pool, x_agent_id, idempotency_key, tool["id"], body.input, RATE_LIMIT
+        )
+    except calls.RateLimited:
+        return error(429, "rate_limit_exceeded", "Rate limit exceeded")
+    if call_id is None:
+        response = await calls.replay(pool, x_agent_id, idempotency_key, tool["id"], body.input)
+        if response is None:
+            return error(409, "idempotency_conflict", "Key already used with another tool or input")
+        return response
+
+    http_status, result = await execute(tool, body.input, request.state.request_id, str(call_id))
+    return await calls.finish(pool, call_id, http_status, result)
+
+
+async def execute(tool, payload, request_id, call_id):
+    def failure(code, message):
+        return {"call_id": call_id, "status": "failed", "attempts": 1,
+                "error": {"code": code, "message": message}}
+
     try:
         response = await app.state.client.post(
-            tool["url"], json=body.input, timeout=tool["timeout_seconds"],
+            tool["url"], json=payload, timeout=tool["timeout_seconds"],
             headers={
-                "X-Request-ID": request.state.request_id,
+                "X-Request-ID": request_id,
                 "X-Call-ID": call_id,
                 "Idempotency-Key": call_id,
             },
@@ -177,9 +200,24 @@ async def invoke(
         response.raise_for_status()
         result = response.json()
         if not isinstance(result, dict):
-            return error(502, "downstream_failure", "Expected a JSON object", **failed)
+            return 502, failure("downstream_failure", "Expected a JSON object")
     except httpx.TimeoutException:
-        return error(504, "downstream_timeout", "Tool timed out", **failed)
+        return 504, failure("downstream_timeout", "Tool timed out")
     except (httpx.HTTPError, ValueError):
-        return error(502, "downstream_failure", "Tool call failed", **failed)
-    return {"call_id": call_id, "status": "succeeded", "result": result, "attempts": 1}
+        return 502, failure("downstream_failure", "Tool call failed")
+    return 200, {"call_id": call_id, "status": "succeeded", "result": result, "attempts": 1}
+
+
+@app.get("/calls/{call_id}")
+async def get_call(call_id: UUID, x_agent_id: str = Header(pattern=r"\S")):
+    row = await app.state.pool.fetchrow(
+        "SELECT agent_id, status, attempts, http_status, response FROM calls WHERE call_id=$1",
+        call_id,
+    )
+    if row is None:
+        return error(404, "call_not_found", "Unknown call")
+    if row["agent_id"] != x_agent_id:
+        return error(403, "permission_denied", "Call belongs to another agent")
+    if row["http_status"] is not None:
+        return {**row["response"], "http_status": row["http_status"]}
+    return {"call_id": str(call_id), "status": row["status"], "attempts": row["attempts"]}
