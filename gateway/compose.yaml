@@ -24,6 +24,8 @@ services:
       RETRY_COUNT: ${RETRY_COUNT:-2}
       RATE_LIMIT: ${RATE_LIMIT:-10}
     depends_on:
+      tools:
+        condition: service_healthy
       db:
         condition: service_healthy
     healthcheck:
@@ -33,6 +35,11 @@ services:
       start_interval: 1s
 
   tools:
+    environment:
+      DATABASE_URL: postgresql://gateway:gateway@db:5432/gateway
+    depends_on:
+      db:
+        condition: service_healthy
     build: .
     command: uvicorn tools:app --host 0.0.0.0 --port 8001 --workers 1 --log-level warning --no-access-log
     ports:

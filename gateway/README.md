@@ -14,11 +14,27 @@ the asyncpg pool with a 3-second deadline and returns `{"status":"ok","database"
 The gateway runs `schema.sql` at startup, including on existing volumes. PostgreSQL
 must be available at startup. Register tools, replace agent permissions and invoke
 the [slow stub](http://localhost:8001/slow/count) using the [API reference](../docs/API.md).
-Each new call makes one HTTP attempt. The gateway stores the outcome by agent and
+The gateway stores the outcome by agent and
 idempotency key. Matching duplicates wait up to two seconds for a result, then
 receive HTTP 202 and a call ID for `GET /calls/{call_id}`. Completed calls replay
-their original response. An interrupted call can remain running until crash
-recovery is implemented.
+their original response.
+
+Run one gateway process per database schema. At startup it resumes pending calls.
+For interrupted running calls it requires downstream deduplication and a remaining
+attempt, otherwise it records `unknown`. The attempt limit is saved at admission.
+Connection setup failures can be retried for all tools. Retries after 5xx responses
+or ambiguous transport failures require `supports_idempotency=true`. Without that
+guarantee, a 5xx response or timeout ends the call as `unknown` and returns HTTP
+502 with `unknown_outcome`. Exhausted timeout retries return HTTP 504. The tool
+may have completed its action even if the gateway never received a response.
+Backoff starts at 100 ms and doubles after each failure.
+
+The stubs store completed effects by call UUID in PostgreSQL. The slow stub delays
+its first acknowledgement after recording the effect. The flaky stub fails 30%
+of requests by default. Register `http://tools:8001/flaky?fail_first=2` for two
+503s then success per call ID. Set `failure_status=400` to test a permanent error,
+or `fail_first=0&delay=1` to delay every successful response by one second.
+`GET /stats/{call_id}` on port 8001 returns request timestamps and execution count.
 
 Use `docker compose logs -f gateway tools` to see JSON request logs. Stop the
 services with `docker compose down`. PostgreSQL data persists in a named volume.
@@ -29,8 +45,8 @@ file before starting the services.
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | `postgresql://gateway:gateway@db:5432/gateway` | Local Compose database |
-| `TIMEOUT_SECONDS` | `5` | Downstream tool timeout |
-| `RETRY_COUNT` | `2` | Future retries after the initial attempt |
+| `TIMEOUT_SECONDS` | `5` | Total HTTP deadline per attempt |
+| `RETRY_COUNT` | `2` | Maximum retries after the initial attempt |
 | `RATE_LIMIT` | `10` | New calls per agent and tool in each fixed database-clock minute |
 
 ## How to test

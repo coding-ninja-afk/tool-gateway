@@ -7,7 +7,7 @@ Due T+0:45. One page; bullets are fine. Update it at the end and say where you c
 - tools: name, URL, input/output schema, runtime settings, filters.
 - agents / agent_permissions: agent identity and allowed tools.
 - rate_limits: agent, tool, window, count.
-- calls: agent, tool, idempotency key, input (JSONB), status, attempts, result, timestamps.
+- calls: agent, tool, idempotency key, input (JSONB), status, attempts, max_attempts, result, timestamps.
 - audit_events: sequence, call ID, event data, previous hash, current hash.
 - audit_head: latest sequence and hash.
 
@@ -81,11 +81,15 @@ Same key and input: return stored result or wait for the running call. Different
 
 - Initial design.
 - Used JSONB equality instead of a separate request hash to simplify idempotency comparison.
+- Persist max_attempts at admission to preserve the retry budget across restarts.
 
 ## What I've proven
 
 - Tool registry - 4 points.
 - Policy engine - 10 points.
 - Idempotency - 10 points.
+- Retries - 6 points.
+- Crash safety - 10 points.
 
-Total: 24/100. 18 tests passed.
+
+Total: 40/100. 28 tests passed.

@@ -8,14 +8,14 @@ class RateLimited(Exception):
     pass
 
 
-async def reserve(pool, agent, key, tool_id, payload, limit):
+async def reserve(pool, agent, key, tool_id, payload, limit, max_attempts):
     async with pool.acquire() as conn, conn.transaction():
         # A competing insert waits for the winner to commit or roll back.
         call_id = await conn.fetchval(
-            """INSERT INTO calls (agent_id, idempotency_key, tool_id, input, status, attempts)
-               VALUES ($1, $2, $3, $4, 'running', 1)
+            """INSERT INTO calls (agent_id, idempotency_key, tool_id, input, status, attempts, max_attempts)
+               VALUES ($1, $2, $3, $4, 'pending', 0, $5)
                ON CONFLICT (agent_id, idempotency_key) DO NOTHING RETURNING call_id""",
-            agent, key, tool_id, payload,
+            agent, key, tool_id, payload, max_attempts,
         )
         if call_id is None:
             return None

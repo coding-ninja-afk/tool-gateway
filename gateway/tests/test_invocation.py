@@ -171,13 +171,13 @@ def test_required_headers_and_timeout(api, agent):
         assert_error(response, 400, "malformed_request")
     assert count() == before
     response = invoke(api, agent, agent, 1, "timeout")
-    assert_error(response, 504, "downstream_timeout")
-    assert response.json()["status"] == "failed"
+    assert_error(response, 502, "unknown_outcome")
+    assert response.json()["status"] == "unknown"
     assert response.json()["attempts"] == 1
     replay = invoke(api, agent, agent, 1, "timeout")
-    assert replay.status_code == 504 and replay.content == response.content
+    assert replay.status_code == 502 and replay.content == response.content
     assert lookup(api, agent, response.json()["call_id"]).json() == {
-        **response.json(), "http_status": 504
+        **response.json(), "http_status": 502
     }
     assert count() == before + 1
 
@@ -189,9 +189,9 @@ def test_downstream_failure_code(api, agent):
     assert_error(invoke(api, agent, agent), 502, "downstream_failure")
 
 
-def db_value(sql, *args):
+def db_value(sql, *args, database_url=None):
     async def query():
-        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        conn = await asyncpg.connect(database_url or os.environ["DATABASE_URL"])
         try:
             return await conn.fetchval(sql, *args)
         finally:
@@ -294,15 +294,30 @@ def test_wait_deadline_and_poll(api, agent):
     assert count() == before + 1
 
 
-@contextmanager
-def gateway_process():
-    # Restart a private gateway in the test container without Docker socket access.
-    proc = subprocess.Popen(["uvicorn", "gateway:app", "--port", "8099", "--workers", "1"])
+@pytest.fixture
+def isolated_db():
+    # No public fallback: a private gateway must never recover another process's calls.
+    schema = "test_" + uuid4().hex
+    db_value(f"CREATE SCHEMA {schema}")
+    url = os.environ["DATABASE_URL"]
     try:
-        with httpx.Client(base_url="http://127.0.0.1:8099") as client:
+        yield url + ("&" if "?" in url else "?") + "search_path=" + schema
+    finally:
+        db_value(f"DROP SCHEMA {schema} CASCADE")
+
+
+@contextmanager
+def service_process(database_url, retries=2, service="gateway"):
+    port = 8099 if service == "gateway" else 8098
+    proc = subprocess.Popen(
+        ["uvicorn", f"{service}:app", "--port", str(port), "--workers", "1"],
+        env={**os.environ, "DATABASE_URL": database_url, "RETRY_COUNT": str(retries)},
+    )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}") as client:
             for _ in range(100):
                 if proc.poll() is not None:
-                    pytest.fail("Gateway exited during startup")
+                    pytest.fail(f"{service} exited during startup")
                 try:
                     if client.get("/health").status_code == 200:
                         break
@@ -310,15 +325,16 @@ def gateway_process():
                     pass
                 time.sleep(0.05)
             else:
-                pytest.fail("Gateway did not become healthy")
-            yield client
+                pytest.fail(f"{service} did not become healthy")
+            yield client, proc
     finally:
         proc.terminate()
         proc.wait(timeout=10)
 
 
-def test_restart_preserves_quota_and_replay(agent):
-    with gateway_process() as client:
+def test_restart_preserves_quota_and_replay(isolated_db):
+    agent = "restart"
+    with service_process(isolated_db) as (client, _):
         register(client, agent, agent)
         within_one_minute(10)
         before = count()
@@ -326,9 +342,135 @@ def test_restart_preserves_quota_and_replay(agent):
         assert original.status_code == 200
         for _ in range(9):
             assert invoke(client, agent, agent).status_code == 200
-    with gateway_process() as restarted:
+    with service_process(isolated_db) as (restarted, _):
         replay = invoke(restarted, agent, agent, key="first")
         assert replay.status_code == 200 and replay.content == original.content
         assert_error(invoke(restarted, agent, agent), 429, "rate_limit_exceeded")
         assert lookup(restarted, agent, original.json()["call_id"]).json()["http_status"] == 200
         assert count() == before + 10
+
+
+def stats(call_id):
+    response = httpx.get(f"http://tools:8001/stats/{call_id}")
+    response.raise_for_status()
+    return response.json()
+
+
+@pytest.mark.parametrize("controls,expected_status,attempts", [
+    ("fail_first=2", 200, 3),
+    ("fail_first=9", 502, 3),
+    ("fail_first=1&failure_status=400", 502, 1),
+    ("fail_first=0&delay=1", 504, 3),
+])
+def test_retry_policy(api, agent, controls, expected_status, attempts):
+    tool = {**slow(agent), "url": f"http://tools:8001/flaky?{controls}",
+            "supports_idempotency": True, "timeout_seconds": 0.2}
+    assert api.post("/tools", json=tool).status_code == 201
+    assert permissions(api, agent, [agent]).status_code == 200
+    response = invoke(api, agent, agent, key="retry")
+    assert response.status_code == expected_status, response.text
+    body = response.json()
+    assert body["attempts"] == attempts
+    assert body["status"] == ("succeeded" if expected_status == 200 else "failed")
+    observed = stats(body["call_id"])
+    times = observed["attempts"]
+    assert len(times) == attempts
+    if attempts == 3:
+        assert times[1] - times[0] >= 0.09
+        assert times[2] - times[1] >= 0.19
+    assert observed["executions"] == int(expected_status in (200, 504))
+    assert db_value("SELECT sum(used) FROM rate_limits WHERE agent_id=$1", agent) == 1
+    assert invoke(api, agent, agent, key="retry").content == response.content
+    assert stats(body["call_id"]) == observed
+
+
+def test_non_idempotent_5xx_is_unknown_without_retry(api, agent):
+    tool = {**slow(agent), "url": "http://tools:8001/flaky?fail_first=1",
+            "supports_idempotency": False}
+    assert api.post("/tools", json=tool).status_code == 201
+    assert permissions(api, agent, [agent]).status_code == 200
+    response = invoke(api, agent, agent, key="ambiguous")
+    assert_error(response, 502, "unknown_outcome")
+    body = response.json()
+    assert body["status"] == "unknown" and body["attempts"] == 1
+    assert lookup(api, agent, body["call_id"]).json() == {**body, "http_status": 502}
+    replay = invoke(api, agent, agent, key="ambiguous")
+    assert replay.status_code == 502 and replay.content == response.content
+    assert len(stats(body["call_id"])["attempts"]) == 1
+
+
+@pytest.mark.parametrize("safe,retries,expected,attempts", [
+    (True, 1, "succeeded", 2),
+    (False, 2, "unknown", 1),
+    (True, 0, "unknown", 1),
+])
+def test_kill_during_dispatch(isolated_db, safe, retries, expected, attempts):
+    agent = "crash"
+    with (
+        service_process(isolated_db, service="tools") as (stub, stub_proc),
+        service_process(isolated_db, retries) as (client, proc),
+    ):
+        tool = {**slow(agent), "url": str(stub.base_url.join("/slow")),
+                "supports_idempotency": safe}
+        assert client.post("/tools", json=tool).status_code == 201
+        assert permissions(client, agent, [agent]).status_code == 200
+        with ThreadPoolExecutor(1) as worker:
+            pending = worker.submit(invoke, client, agent, agent, 4, "crash")
+            deadline = time.monotonic() + 3
+            while stub.get("/slow/count").json()["count"] == 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert stub.get("/slow/count").json()["count"] == 1 and not pending.done()
+            proc.kill()
+            stub_proc.kill()
+            proc.wait(timeout=3)
+            with pytest.raises(httpx.TransportError):
+                pending.result()
+    call_id = db_value(
+        "SELECT call_id FROM calls WHERE status='running' AND attempts=1",
+        database_url=isolated_db,
+    )
+    assert call_id
+    # Change the process default in both directions to prove the saved budget wins.
+    with (
+        service_process(isolated_db, service="tools") as (stub, _),
+        service_process(isolated_db, 0 if retries else 5) as (client, _),
+    ):
+        replay = invoke(client, agent, agent, 4, "crash")
+        assert replay.status_code == (200 if expected == "succeeded" else 502)
+        assert replay.json()["status"] == expected
+        assert replay.json()["attempts"] == attempts
+        assert replay.json()["call_id"] == str(call_id)
+        assert lookup(client, agent, call_id).json()["status"] == expected
+        observed = stub.get(f"/stats/{call_id}").json()
+        assert len(observed["attempts"]) == attempts
+        assert observed["executions"] == 1
+        assert stub.get("/slow/count").json()["count"] == 0
+
+
+def test_recover_pending(isolated_db):
+    agent = "pending"
+    with service_process(isolated_db) as (client, _):
+        register(client, agent, agent)
+    call_id = db_value(
+        """INSERT INTO calls (agent_id, tool_id, idempotency_key, input, status)
+           SELECT $1, id, 'pending', '{"delay":0}', 'pending' FROM tools RETURNING call_id""",
+        agent, database_url=isolated_db,
+    )
+    before = count()
+    with service_process(isolated_db) as (client, _):
+        response = invoke(client, agent, agent, key="pending")
+        assert response.status_code == 200
+        assert response.json()["call_id"] == str(call_id)
+        assert response.json()["attempts"] == 1
+        assert count() == before + 1
+
+
+def test_connection_refused_retries_without_dispatch(api, agent):
+    # Loopback is the gateway container and has no listener on port 1.
+    tool = {**slow(agent), "url": "http://127.0.0.1:1/slow"}
+    assert api.post("/tools", json=tool).status_code == 201
+    assert permissions(api, agent, [agent]).status_code == 200
+    response = invoke(api, agent, agent)
+    assert_error(response, 502, "downstream_failure")
+    assert response.json()["attempts"] == 3
+    assert response.json()["status"] == "failed"

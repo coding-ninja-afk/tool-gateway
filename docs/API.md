@@ -208,8 +208,17 @@ Idempotent tools deduplicate by call ID.
 
 The counter resets on stub service restart.
 
-Additional test controls and counters will be documented when implemented.
+Flaky tool supports optional query parameters:
+
+- `fail_first`: number of initial failures per call ID. If omitted, failure rate is 30%.
+- `failure_status`: HTTP error status (400–599), default 503.
+- `delay`: successful response delay (0–10s), default 0.
+
+Example: `/flaky?fail_first=2` fails twice before succeeding.
+
+`GET /stats/{call_id}` returns downstream request timestamps (Unix seconds) and the durable execution count.
 
 ## Changelog
 
 - Clarified schema support, tool identifiers and permission replacement behavior. Added /slow/count for testing.
+- Added flaky tool test controls and per-call execution statistics.

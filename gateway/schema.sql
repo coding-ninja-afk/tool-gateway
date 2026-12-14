@@ -42,3 +42,7 @@ CREATE TABLE IF NOT EXISTS calls (
     finished_at timestamptz,
     UNIQUE (agent_id, idempotency_key)
 );
+
+-- Existing single-attempt calls had no retry allowance.
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS max_attempts integer NOT NULL DEFAULT 1
+    CHECK (max_attempts > 0);

@@ -23,6 +23,8 @@ DB_HEALTH_TIMEOUT_SECONDS = 3
 TIMEOUT_SECONDS = float(os.getenv("TIMEOUT_SECONDS", "5"))
 RETRY_COUNT = int(os.getenv("RETRY_COUNT", "2"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT", "10"))
+if RETRY_COUNT < 0:
+    raise ValueError("RETRY_COUNT must be nonnegative")
 if RATE_LIMIT < 1:
     raise ValueError("RATE_LIMIT must be positive")
 
@@ -38,7 +40,15 @@ async def lifespan(app: FastAPI):
         app.state.pool = pool
         async with httpx.AsyncClient() as client:
             app.state.client = client
-            yield
+            # Snapshot before serving requests so recovery never picks up new calls.
+            unfinished = await pool.fetch(
+                """SELECT call_id FROM calls WHERE status IN ('pending', 'running')
+                   ORDER BY created_at"""
+            )
+            async with asyncio.TaskGroup() as tasks:
+                for row in unfinished:
+                    tasks.create_task(execute(row["call_id"], str(row["call_id"])))
+                yield
 
 
 app = FastAPI(lifespan=lifespan)
@@ -169,7 +179,7 @@ async def invoke(
     pool = app.state.pool
     try:
         call_id = await calls.reserve(
-            pool, x_agent_id, idempotency_key, tool["id"], body.input, RATE_LIMIT
+            pool, x_agent_id, idempotency_key, tool["id"], body.input, RATE_LIMIT, RETRY_COUNT + 1
         )
     except calls.RateLimited:
         return error(429, "rate_limit_exceeded", "Rate limit exceeded")
@@ -179,33 +189,70 @@ async def invoke(
             return error(409, "idempotency_conflict", "Key already used with another tool or input")
         return response
 
-    http_status, result = await execute(tool, body.input, request.state.request_id, str(call_id))
-    return await calls.finish(pool, call_id, http_status, result)
+    return await execute(call_id, request.state.request_id)
 
 
-async def execute(tool, payload, request_id, call_id):
-    def failure(code, message):
-        return {"call_id": call_id, "status": "failed", "attempts": 1,
-                "error": {"code": code, "message": message}}
+async def execute(call_id, request_id):
+    pool = app.state.pool
+    call = await pool.fetchrow(
+        """SELECT c.status, c.input, c.attempts, c.max_attempts, t.url,
+                  t.timeout_seconds, t.supports_idempotency
+           FROM calls c JOIN tools t ON t.id=c.tool_id WHERE c.call_id=$1""",
+        call_id,
+    )
+    attempts = call["attempts"]
+    safe = call["supports_idempotency"]
+    headers = {"X-Request-ID": request_id, "X-Call-ID": str(call_id),
+               "Idempotency-Key": str(call_id)}
 
-    try:
-        response = await app.state.client.post(
-            tool["url"], json=payload, timeout=tool["timeout_seconds"],
-            headers={
-                "X-Request-ID": request_id,
-                "X-Call-ID": call_id,
-                "Idempotency-Key": call_id,
-            },
+    async def failure(status, code, message, state="failed"):
+        return await calls.finish(pool, call_id, status, {
+            "call_id": str(call_id), "status": state, "attempts": attempts,
+            "error": {"code": code, "message": message},
+        })
+
+    if call["status"] == "running" and (not safe or attempts >= call["max_attempts"]):
+        return await failure(502, "unknown_outcome", "Interrupted tool call", "unknown")
+
+    while attempts < call["max_attempts"]:
+        if attempts:
+            await asyncio.sleep(0.1 * 2 ** (attempts - 1))
+        # Commit the dispatch marker before sending any bytes. Never hold a
+        # connection while waiting for HTTP or sleeping between attempts.
+        attempts = await pool.fetchval(
+            """UPDATE calls SET status='running', attempts=attempts+1
+               WHERE call_id=$1 AND attempts < max_attempts RETURNING attempts""",
+            call_id,
         )
-        response.raise_for_status()
-        result = response.json()
-        if not isinstance(result, dict):
-            return 502, failure("downstream_failure", "Expected a JSON object")
-    except httpx.TimeoutException:
-        return 504, failure("downstream_timeout", "Tool timed out")
-    except (httpx.HTTPError, ValueError):
-        return 502, failure("downstream_failure", "Tool call failed")
-    return 200, {"call_id": call_id, "status": "succeeded", "result": result, "attempts": 1}
+        try:
+            async with asyncio.timeout(call["timeout_seconds"]):
+                response = await app.state.client.post(
+                    call["url"], json=call["input"], headers=headers, timeout=None
+                )
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict):
+                return await failure(502, "downstream_failure", "Expected a JSON object")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.is_server_error and not safe:
+                return await failure(502, "unknown_outcome", "Tool outcome unknown", "unknown")
+            if not exc.response.is_server_error or attempts >= call["max_attempts"]:
+                return await failure(502, "downstream_failure", "Tool call failed")
+        except (TimeoutError, httpx.TransportError) as exc:
+            # A failed connection setup is safe to retry even without deduplication.
+            if not safe and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                return await failure(502, "unknown_outcome", "Tool outcome unknown", "unknown")
+            if attempts >= call["max_attempts"]:
+                if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                    return await failure(504, "downstream_timeout", "Tool timed out")
+                return await failure(502, "downstream_failure", "Tool connection failed")
+        except (httpx.HTTPError, ValueError):
+            return await failure(502, "downstream_failure", "Invalid tool response")
+        else:
+            return await calls.finish(pool, call_id, 200, {
+                "call_id": str(call_id), "status": "succeeded",
+                "result": result, "attempts": attempts,
+            })
 
 
 @app.get("/calls/{call_id}")

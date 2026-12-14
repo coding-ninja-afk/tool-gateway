@@ -63,6 +63,24 @@ n/a
 
 Accepted JSONB equality instead of a separate request hash. No code corrections needed.
 
+## Entry 4
+
+**What I asked for**
+
+Implement retries and crash recovery with actual process-crash tests.
+
+**What it got wrong**
+
+Non-idempotent 5xx responses were marked failed despite uncertain outcomes.
+
+**How I caught it**
+
+Reviewed retry and failure handling.
+
+**What I changed**
+
+Mark ambiguous 5xx outcomes as unknown without retrying. Added a regression test.
+
 ---
 
 ## Decisions I made myself
